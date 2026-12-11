@@ -293,17 +293,55 @@ enum RescoreBackgroundScheduler {
             + " backgrounded=\(backgroundedAtEnd)"
     }
 
-    /// Rest between units of re-score work when backgrounded, so the pass stays under iOS's background CPU
-    /// limit instead of being killed by it (`RescoreBackgroundPolicy.backgroundRestPerWorkSecond`). `mark` is
-    /// the uptime the work since the last rest started at, in nanoseconds. It is left alone until a quantum of
-    /// work has built up (`backgroundWorkQuantumSeconds`), so short units run back to back, and it is reset
-    /// after a rest or in the foreground.
+    /// Trailing process-CPU samples used by `CPUPacingPolicy` to keep background rescores under iOS's
+    /// 48 CPU-s / 60 s `cpu_resource_fatal` limit.
+    private static var cpuSamples: [CPUSample] = []
+    private static var lastPaceCPU: Double?
+    private static var maxUnitHeadroom: Double = 0
+
+    private static func recordCPUSample() -> CPUSample? {
+        guard let cpu = processCPUSeconds() else { return nil }
+        let uptime = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+        let sample = CPUSample(uptime: uptime, cpu: cpu)
+        cpuSamples = CPUPacingPolicy.pruned(cpuSamples, now: uptime)
+        cpuSamples.append(sample)
+        return sample
+    }
+
+    private static func cpuRestStep() -> (rest: Double?, background: Bool) {
+        let background = isBackgrounded
+        guard background else {
+            lastPaceCPU = nil
+            maxUnitHeadroom = 0
+            return (0, false)
+        }
+        guard let now = recordCPUSample() else { return (nil, true) }
+        if let prev = lastPaceCPU, now.cpu >= prev {
+            maxUnitHeadroom = min(max(maxUnitHeadroom, now.cpu - prev), CPUPacingPolicy.maxHeadroomSeconds)
+        }
+        lastPaceCPU = now.cpu
+        let prior = cpuSamples.count > 1 ? Array(cpuSamples.dropLast()) : []
+        return (CPUPacingPolicy.restSeconds(prior, now: now, headroom: maxUnitHeadroom), true)
+    }
+
+    /// Rest between units of re-score work when backgrounded, pacing against measured process CPU via
+    /// `CPUPacingPolicy` (with wall-time `RescoreBackgroundPolicy.restSeconds` as fallback if the CPU read
+    /// fails). In the foreground no CPU limit applies, so this returns immediately without resting.
     nonisolated static func paceIfBackgrounded(since mark: inout UInt64) async {
-        let workSeconds = Double(DispatchTime.now().uptimeNanoseconds &- mark) / 1_000_000_000
-        let background = await MainActor.run { isBackgrounded }
-        let rest = RescoreBackgroundPolicy.restSeconds(afterWorkSeconds: workSeconds, isBackground: background)
-        if rest > 0 { try? await Task.sleep(nanoseconds: UInt64(rest * 1_000_000_000)) }
-        if rest > 0 || !background { mark = DispatchTime.now().uptimeNanoseconds }
+        for _ in 0..<CPUPacingPolicy.maxRestsPerPacePoint {
+            let (policyRest, background) = await MainActor.run { cpuRestStep() }
+            guard background else {
+                mark = DispatchTime.now().uptimeNanoseconds
+                return
+            }
+            let rest = policyRest ?? RescoreBackgroundPolicy.restSeconds(
+                afterWorkSeconds: Double(DispatchTime.now().uptimeNanoseconds &- mark) / 1_000_000_000,
+                isBackground: background)
+            guard rest > 0 else { return }
+            try? await Task.sleep(nanoseconds: UInt64(rest * 1_000_000_000))
+            mark = DispatchTime.now().uptimeNanoseconds
+            if policyRest == nil || Task.isCancelled { return }
+        }
     }
 
     /// Hold an execution assertion for the duration of `work` so a SHORT pass is not suspended halfway.

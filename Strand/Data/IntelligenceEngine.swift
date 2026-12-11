@@ -802,6 +802,7 @@ final class IntelligenceEngine: ObservableObject {
         // be the only line of defence. The pending flag is cleared below once the re-heal completes.
         let pending = UserDefaults.standard.bool(forKey: Self.timestampHealPendingKey)
         guard pending || !UserDefaults.standard.bool(forKey: Self.timestampHealFlagKey) else { return }
+        guard !RescoreBackgroundScheduler.isBackgrounded else { return }
         guard let store = await repo.storeHandle() else { return }   // no store yet → retry next launch
         let result: WhoopStore.TimestampHealResult
         do {
@@ -1258,7 +1259,10 @@ final class IntelligenceEngine: ObservableObject {
             dayScanCacheConfigSig = dayCacheConfigSig
             dayCacheConfigDropped = true
         }
-        if let selectedNight { dayScanCache.removeValue(forKey: selectedNight.day) }
+        if let selectedNight {
+            dayScanCache.removeValue(forKey: selectedNight.day)
+            diskDays.removeValue(forKey: selectedNight.day)
+        }
         let inDayScanCache = dayScanCache
         let inDiskDays = diskDays
 
@@ -2084,22 +2088,8 @@ final class IntelligenceEngine: ObservableObject {
         for scan in scanned {
             if let line = scan.sleepBoundaryLine { diagnosticSink?(line + " phase=scan-output", nil) }
         }
-        // Never treat a partial scan as completed, publish it, or advance its watermark.
-        if stopIfCancelled("scan") { return }
-        // #1005: write the loop's updated reuse cache back to the (main-actor) stored property. The pass ran
-        // to completion above (`.value` awaited), so there is no concurrent access.
-        #if NOOP_SYNC_DIAGNOSTICS && os(iOS)
-        OvernightDiagnostics.record("analysis-phase scan-returned background=\(RescoreBackgroundScheduler.isBackgrounded) expiryDelta=\(RescoreBackgroundScheduler.assertionExpiries - reScoreExpiriesAtStart)")
-        #endif
-        if selectedNight != nil && selectedReadState.hasFailure {
-            onSelectedNightFinished?(.failed)
-            return
-        }
-        guard selectedNight == nil || !scanned.isEmpty else {
-            onSelectedNightFinished?(.insufficientData)
-            return
-        }
-        guard selectedNight == nil || !Task.isCancelled else { return }
+        // Persist every newly scored night to disk even if background time expired mid-pass, so the next
+        // wake resumes from the nights already scored instead of restarting cold.
         dayScanCache = updatedDayScanCache
         let diskChanged = diskDays != updatedDiskDays || persistedDiskConfiguration != diskConfig
         diskDays = updatedDiskDays
@@ -2124,6 +2114,22 @@ final class IntelligenceEngine: ObservableObject {
             }.value
             if lastDiskData != previousDiskData { persistedDiskConfiguration = diskConfig }
         }
+        // Never treat a partial scan as completed, publish it, or advance its watermark.
+        if stopIfCancelled("scan") { return }
+        // #1005: write the loop's updated reuse cache back to the (main-actor) stored property. The pass ran
+        // to completion above (`.value` awaited), so there is no concurrent access.
+        #if NOOP_SYNC_DIAGNOSTICS && os(iOS)
+        OvernightDiagnostics.record("analysis-phase scan-returned background=\(RescoreBackgroundScheduler.isBackgrounded) expiryDelta=\(RescoreBackgroundScheduler.assertionExpiries - reScoreExpiriesAtStart)")
+        #endif
+        if selectedNight != nil && selectedReadState.hasFailure {
+            onSelectedNightFinished?(.failed)
+            return
+        }
+        guard selectedNight == nil || !scanned.isEmpty else {
+            onSelectedNightFinished?(.insufficientData)
+            return
+        }
+        guard selectedNight == nil || !Task.isCancelled else { return }
         // #1538: the pass after the day loop was never measured. The cost line above brackets the loop and
         // is emitted the moment it returns, so a pass whose time went somewhere later reported a small
         // prep/score and no account of the rest — which is where the steps calibration was re-folding sixty
