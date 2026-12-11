@@ -268,6 +268,7 @@ struct SettingsView: View {
                 strapCard.staggeredAppear(index: 3)
                 #if os(iOS)
                 liveNotificationsCard.staggeredAppear(index: 3)
+                TrainingFavoritesView()
                 #endif
                 streakCard.staggeredAppear(index: 4)
                 featuresCard.staggeredAppear(index: 5)
@@ -1575,11 +1576,11 @@ struct SettingsView: View {
                 liveNotificationSwitch("Live heart rate", isOn: $liveActivityEnabled,
                                        detail: "While the strap is connected.")
                 rowDivider
+                liveNotificationSwitch("Training", isOn: $workoutLiveActivityEnabled,
+                                       detail: "Control a running workout from the Lock Screen.")
+                rowDivider
                 liveNotificationSwitch("Lift Log session", isOn: $liftLiveActivityEnabled,
                                        detail: "Your set, rest and heart rate, and the Lock Screen light-up on a double-tap.")
-                rowDivider
-                liveNotificationSwitch("Workout", isOn: $workoutLiveActivityEnabled,
-                                       detail: "Duration, distance, pace and heart rate while a workout runs.")
                 rowDivider
                 liveNotificationSwitch("Strap sync", isOn: $syncLiveActivityEnabled,
                                        detail: "Progress while NOOP pulls history from the strap.")
@@ -2841,7 +2842,7 @@ private struct SettingsDisclosureGroup<Content: View>: View {
 
 /// A grouped settings card: a "Settings" overline + icon + title header, an explanatory blurb,
 /// then content. The surface stays neutral; accent blue is reserved for the icon and controls.
-private struct SettingsSection<Content: View>: View {
+struct SettingsSection<Content: View>: View {
     let icon: String
     let title: LocalizedStringKey
     let blurb: LocalizedStringKey

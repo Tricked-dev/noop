@@ -8,6 +8,7 @@ import SwiftUI
 @main
 struct NOOPWidgetBundle: WidgetBundle {
     var body: some Widget {
+        TrainingWidget()
         NOOPWidget()
         QuickLogWidget()
         NOOPLiveActivity()
@@ -15,7 +16,7 @@ struct NOOPWidgetBundle: WidgetBundle {
         HeartRateWidget()
         StressWidget()
         LiftLiveActivity()
-        SyncLiveActivity()
         WorkoutLiveActivity()
+        SyncLiveActivity()
     }
 }
