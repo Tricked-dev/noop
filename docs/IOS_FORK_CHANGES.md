@@ -44,7 +44,13 @@ replaces the older batched UserDefaults tail; lifecycle flushing of that removed
 
 The upstream refresh also includes open-night Health write-back deferral, the Today weight tile's
 Health/profile source, alarm readout corrections, display/import fixes, and background scoring
-retry/pacing changes. Original upstream attribution is retained. Cross-platform repository-baseline
+retry/pacing changes. Additional community Apple/iOS fixes and features integrated on this branch
+credit their upstream authors:
+
+- **Store, backup, and analytics:** `johannesdwicahyo` (SQLite backup-API archive and WAL-safe restore snapshot, source-identity and archived-row day-owner fixes, strap re-add reconnect), `msff` (rowid-frontier analysis fingerprint and per-day witness memoization), `andremiliano` (off-actor WhoopStore reads, per-sport Apple Health workout types, live Heart Rate card arming, Trends Report sheet sizing, sleep stages-vs-typical split), `BraedenBDev` (positional stream cursor decoding, weight/height day-cache signature), `kavemang` (gravity witness seek, immediate workout edit refresh, early-bedtime canonical sleep selector), `goodgord` (sleep `mergePeriods` gap guard, Coach swipe/keyboard and bubble redraw fixes), `Ayu5hsingh` (WHOOP 4.0 learned skin-temperature anchor on Full-Day timeline), `ssthormess` (selected-night sleep efficiency), `matthiasthomas` (Rest insights ranking, Explore sleep efficiency, 2W/3W Trends range bounds).
+- **BLE, UI performance, Coach, and iOS features:** `newideas99` (Devices screen log-scan avoidance and stalled scan handoff), `DX23876` (bond-loop standing connect parking, Today workout auto-detect and journal card load triggers), `charliecai01` (keeping strap switcher visible during dropout), `UtkuDenizAltiok` (wind-down nudge and sleep-need alignment, Charge skin-temperature unit and deduplication, Trends range-average card, hidden Coach tab swipe guard, daily SDNN quality gates, deleted sleep window list, opt-in 3-hour sync reminder), `AlexSchmidt1999` (off-main-actor day-cycle HR processing, displayed-state shell updates, Trends calendar reuse, stable HR annotations, vectorized line charts, atomic Today load, non-shifting sync banner, lazy dashboard sections, Apple AI request and model fixes), `obinfalah1` (Apple on-device Foundation Models Coach provider), `Sternpaul` (Workout Live Activity), `Jordan2139` (Quick Log Home and Lock Screen widget shortcuts).
+
+Original upstream attribution is retained. Cross-platform repository-baseline
 checks can report divergence because this branch does not update the independent Android code.
 
 ## Building and checking
