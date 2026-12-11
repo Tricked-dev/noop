@@ -167,9 +167,14 @@ public enum SedentaryDetector {
     /// flurries average out, short enough that sustained walking still crosses the threshold within a
     /// minute or two.
     public static let defaultSmoothWindowS: Double = 240.0
-    /// Break a sedentary bout when the inter-record time gap exceeds this (seconds). Also the freshness
-    /// tolerance the live path uses to decide a bout is still "current".
+    /// Break a sedentary bout when the inter-record time gap exceeds this (seconds).
     public static let maxGapS: Int = 20 * 60
+    /// Maximum staleness of the newest gravity sample relative to `nowSec` (seconds) for a sedentary
+    /// bout to trigger a live nudge. Older offloads describe past history, not what the wearer is doing now.
+    public static let maxOffloadAgeS: Int = 5 * 60
+    /// Short trailing window (seconds) checked right before buzzing so walking started 1–3 minutes before
+    /// an offload suppresses the alert even before the 4-minute smoothing window flushes out prior stillness.
+    public static let recentMotionWindowS: Int = 60
     /// Default minimum sedentary-bout length (minutes) — InactivityPrefs threshold default.
     public static let defaultThresholdMinutes: Int = 45
     /// The detector's own floor when a caller doesn't pass a user threshold (ActivityDetector default).
@@ -294,8 +299,26 @@ public enum SedentaryDetector {
                                          smoothWindowSeconds: config.smoothWindowSeconds)
         guard let bout = bouts.max(by: { $0.end < $1.end }) else { return noBuzz(next) }
 
-        // The bout must be current — its end near the newest sample (the user is still seated).
-        if newest - bout.end > maxGapS { return noBuzz(next, bout) }
+        // The bout must STILL BE OPEN at the newest sample: if movement already ended the bout even a few
+        // minutes before the offload, `bout.end < newest` and the user has already gotten up.
+        if bout.end < newest { return noBuzz(next, bout) }
+        // Do not fire for stale gravity history when the offload lags far behind wall clock.
+        if nowSec - newest > maxOffloadAgeS { return noBuzz(next, bout) }
+        // Catch movement that began 1–3 minutes before the offload, before the 4-minute smoothing window
+        // catches up: if the final 60 s already averages above the move threshold, the wearer is moving.
+        let motion = WorkoutDetector.activitySeries(gravity)
+        let tailStart = newest - recentMotionWindowS
+        var tailSum = 0.0
+        var tailCount = 0
+        for p in motion where p.ts >= tailStart {
+            if p.intensity.isFinite {
+                tailSum += p.intensity
+                tailCount += 1
+            }
+        }
+        if tailCount > 0 && (tailSum / Double(tailCount)) > config.moveThresholdG {
+            return noBuzz(next, bout)
+        }
         if !mayBuzz(config, worn: worn, boutEndEpochSec: bout.end, tzOffsetSec: tzOffsetSec) { return noBuzz(next, bout) }
 
         let reNudgeS = config.reNudgeMinutes * 60

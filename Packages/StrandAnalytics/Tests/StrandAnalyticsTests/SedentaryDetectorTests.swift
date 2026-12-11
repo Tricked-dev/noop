@@ -181,20 +181,66 @@ final class SedentaryDetectorTests: XCTestCase {
     }
 
     func testResetsOnDetectedMovement() {
-        // The bout ended (the user walked), so its end is far behind the newest sample → not current.
-        // 30 min sitting then 10 min walking; newest is at the end of the walk, bout end ~30 min, gap
-        // (newest - boutEnd) ~10 min > maxGapS? maxGapS is 20 min, so we use a longer walk to exceed it.
+        // 30 min sitting then 5 min walking: the bout ended before the newest sample, so it must not buzz.
         var g: [GravitySample] = []
         var t = 0
         while t <= 30 * 60 { g.append(gravS(t, (t / cad) % 2 == 0 ? 0.0 : 0.02)); t += cad }
-        while t <= 55 * 60 { g.append(gravS(t, (t / cad) % 2 == 0 ? 0.0 : 0.5)); t += cad } // 25-min walk > 20-min maxGapS
+        while t <= 35 * 60 { g.append(gravS(t, (t / cad) % 2 == 0 ? 0.0 : 0.5)); t += cad }
         let newest = g.map { $0.ts }.max()!
         let cfg = SedentaryConfig(enabled: true, notificationsMasterOn: true,
                                   thresholdMinutes: 15, activeHoursEnabled: false,
                                   quietHoursEnabled: false, onlyWhenWorn: false)
         let d = SedentaryDetector.evaluate(g, state: .initial, config: cfg,
                                            worn: true, nowSec: newest, tzOffsetSec: 0)
-        XCTAssertFalse(d.shouldBuzz, "the user got up and walked — the stale bout must not re-buzz")
+        XCTAssertFalse(d.shouldBuzz, "walking for 5 min after sitting must not trigger a still-sitting alert")
+    }
+
+    func testRecentWalkBeforeOffloadSuppressesAlert() {
+        // 30 min sitting then 90 s of gentle walking (~0.25 g) right before offload: the 4-min smooth
+        // window is still dragged below 0.15 g by prior sitting, but the final 60 s clearly shows walking.
+        var g: [GravitySample] = []
+        var t = 0
+        while t <= 30 * 60 { g.append(gravS(t, (t / cad) % 2 == 0 ? 0.0 : 0.02)); t += cad }
+        while t <= 31 * 60 + 30 { g.append(gravS(t, (t / cad) % 2 == 0 ? 0.0 : 0.25)); t += cad }
+        let newest = g.map { $0.ts }.max()!
+        let cfg = SedentaryConfig(enabled: true, notificationsMasterOn: true,
+                                  thresholdMinutes: 15, activeHoursEnabled: false,
+                                  quietHoursEnabled: false, onlyWhenWorn: false)
+        let d = SedentaryDetector.evaluate(g, state: .initial, config: cfg,
+                                           worn: true, nowSec: newest, tzOffsetSec: 0)
+        XCTAssertFalse(d.shouldBuzz, "recent walking at the tail of an offload must suppress the alert")
+    }
+
+    func testStaleOffloadDoesNotBuzz() {
+        // 30 min sitting, but the newest sample is 10 min behind wall clock (> maxOffloadAgeS).
+        var sit: [GravitySample] = []
+        var t = 0
+        while t <= 30 * 60 { sit.append(gravS(t, (t / cad) % 2 == 0 ? 0.0 : 0.02)); t += cad }
+        let newest = sit.map { $0.ts }.max()!
+        let cfg = SedentaryConfig(enabled: true, notificationsMasterOn: true,
+                                  thresholdMinutes: 15, activeHoursEnabled: false,
+                                  quietHoursEnabled: false, onlyWhenWorn: false)
+        let d = SedentaryDetector.evaluate(sit, state: .initial, config: cfg,
+                                           worn: true, nowSec: newest + 10 * 60, tzOffsetSec: 0)
+        XCTAssertFalse(d.shouldBuzz, "stale gravity history must not fire a live still-sitting alert")
+    }
+
+    func testIsolatedReachNearEndStillBuzzes() {
+        // A single brief reach in the final minute stays below the 60 s average move threshold.
+        var sit: [GravitySample] = []
+        var t = 0
+        while t <= 30 * 60 {
+            let reach = (t == 29 * 60 + 30)
+            sit.append(gravS(t, reach ? 1.0 : ((t / cad) % 2 == 0 ? 0.0 : 0.02)))
+            t += cad
+        }
+        let newest = sit.map { $0.ts }.max()!
+        let cfg = SedentaryConfig(enabled: true, notificationsMasterOn: true,
+                                  thresholdMinutes: 15, activeHoursEnabled: false,
+                                  quietHoursEnabled: false, onlyWhenWorn: false)
+        let d = SedentaryDetector.evaluate(sit, state: .initial, config: cfg,
+                                           worn: true, nowSec: newest, tzOffsetSec: 0)
+        XCTAssertTrue(d.shouldBuzz, "a single brief desk reach near the end should not hide genuine sitting")
     }
 
     func testRespectsDisabledFlag() {
