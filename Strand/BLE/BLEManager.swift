@@ -614,6 +614,9 @@ public final class BLEManager: NSObject, ObservableObject {
     private var backfiller: Backfiller?
     /// True while a historical offload session is in progress (frames route to Backfiller).
     private var backfilling = false
+    /// Armed when an offload session starts and spent by `publishDrainEnded`, so a drain end is published
+    /// once per drain and only when a session actually ran.
+    private var drainEndGate = DrainEndGate()
     #if NOOP_SYNC_DIAGNOSTICS
     private var syncDiagnosticStarted: UInt64?
     private var syncDiagnosticFrames: [UInt8: Int] = [:]
@@ -1509,7 +1512,7 @@ public final class BLEManager: NSObject, ObservableObject {
         Task { @MainActor [state] in
             // Never overwrite a value this session earned: a HISTORY_COMPLETE landing while the registry
             // read was in flight is newer than anything persisted, and must win.
-            if state.lastSyncedAt == nil { state.lastSyncedAt = seed }
+            if state.lastSync == nil { state.lastSync = LastSync(at: seed, source: .seed) }
         }
     }
 
@@ -2650,6 +2653,13 @@ public final class BLEManager: NSObject, ObservableObject {
         seq = seq &+ 1
         let frame = command.frame(seq: seq, payload: payload)
         p.writeValue(Data(frame), for: ch, type: writeType)
+        if command == .historicalDataResult {
+            historicalAckLogCounter += 1
+            if historicalAckLogCounter == 1 || historicalAckLogCounter.isMultiple(of: 25) {
+                log("→ \(command.label) ack #\(historicalAckLogCounter) payload=\(hex(payload))")
+            }
+            return
+        }
         log("→ \(command.label) payload=\(hex(payload))")
     }
 
@@ -2798,6 +2808,7 @@ public final class BLEManager: NSObject, ObservableObject {
         #endif
         backfilling = true
         state.backfilling = true
+        drainEndGate.sessionStarted()
         state.syncChunksThisSession = 0
         state.syncFirstDataUnix = nil
         state.syncFrontierUnix = nil
@@ -2960,6 +2971,12 @@ public final class BLEManager: NSObject, ObservableObject {
         // success nor a failure: nothing was lost, and the next sync re-offloads what was left.
         // If a future edit starts classifying more reasons, this one must stay in the fall-through.
         exitBackfilling(reason: "aborted by user")
+        publishDrainEnded(reason: "aborted")
+    }
+
+    private func publishDrainEnded(reason: String) {
+        guard drainEndGate.takeEnd() else { return }
+        state.noteDrainEnded(reason: reason)
     }
 
     private func exitBackfilling(reason: String) {
@@ -3109,7 +3126,7 @@ public final class BLEManager: NSObject, ObservableObject {
         if persistedSensorRows { consecutiveEmptyOffloads = 0 }
         else if consecutiveAutoContinues == 0 { consecutiveEmptyOffloads += 1 }
         if reason == "HISTORY_COMPLETE" {
-            state.lastSyncedAt = Date().timeIntervalSince1970
+            state.lastSync = LastSync(at: Date().timeIntervalSince1970, source: .whoop)
             // #77 / #91: a sync that COMPLETED but discarded records must not read as a clean
             // "History synced" — the wording distinguishes bytes saved on this Mac from bytes the
             // full archive could not preserve, so "saved" is never claimed falsely.
@@ -3320,7 +3337,10 @@ public final class BLEManager: NSObject, ObservableObject {
     private func maybeAutoContinueBackfill(trimAdvanced: Bool, persistedSensorRows: Bool, completed: Bool, historicalFrontier: Int?) {
         // Cheap pre-checks first (no Task if we already know we won't continue): still connected, under
         // the cap, and the trim moved. The frontier read only happens when those already hold.
-        guard state.connected, state.bonded else { return }
+        guard state.connected, state.bonded else {
+            if !backfilling { publishDrainEnded(reason: "link down") }
+            return
+        }
         let newest = strapNewestTs
         let count = consecutiveAutoContinues
         Task { @MainActor in
@@ -3364,6 +3384,7 @@ public final class BLEManager: NSObject, ObservableObject {
                 consecutiveAutoContinues = 0
                 state.historyPendingSync = false
                 log("Backfill: caught up to the current five-minute window; no immediate repeat")
+                if !backfilling { publishDrainEnded(reason: "caught up") }
                 return
             }
             #endif
@@ -3397,6 +3418,10 @@ public final class BLEManager: NSObject, ObservableObject {
                 if count < BackfillContinuation.defaultMaxAutoContinues {
                     consecutiveAutoContinues = 0
                 }
+                if !backfilling {
+                    publishDrainEnded(reason: count >= BackfillContinuation.defaultMaxAutoContinues
+                                      ? "auto-continue cap" : "no further re-kick")
+                }
                 return
             }
             // Guard against a race: a real backfill may already have re-started (periodic/connect) in the
@@ -3409,6 +3434,7 @@ public final class BLEManager: NSObject, ObservableObject {
             // requestSync still re-checks connected/bonded/not-backfilling before kicking, and the
             // consecutive-cap above is the runaway guard.
             requestSync(.autoContinue)
+            if !backfilling { publishDrainEnded(reason: "re-kick did not start") }
         }
     }
 
@@ -6887,6 +6913,7 @@ extension BLEManager: @preconcurrency CBCentralManagerDelegate {
         lastSessionEndTrim = nil
         backfilling = false
         state.backfilling = false
+        publishDrainEnded(reason: "disconnected")
         state.historyPendingSync = false   // #1164: a stale "pending" must not outlive the link
         state.syncChunksThisSession = 0
         // A mid-sync disconnect bypasses exitBackfilling, so clear the reject counters here too —

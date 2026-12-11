@@ -309,6 +309,10 @@ final class AppModel: ObservableObject {
             if line.hasPrefix("re-score:") || line.hasPrefix("sleep-boundary ") { OvernightDiagnostics.record(line) }
             #endif
         }
+        RescoreBackgroundScheduler.offloadActive = { [live] in live.backfilling }
+        RescoreBackgroundScheduler.holdLog = { [live] line in live.append(log: line) }
+        DrainRefreshWiring.subscribeOffloadFall(to: live) { RescoreBackgroundScheduler.noteOffloadSignalFell() }
+            .store(in: &hrCancellables)
         // Workouts & GPS test mode (Test Centre): wire the Repository (auto-detect inputs/why + cross-source
         // dedup decisions) and the GPS recorder (fix-progress) tagged sinks to the SAME shareable strap log.
         // Each emitter re-checks `TestCentre.active(.workouts)` before building a line, so these wirings are
@@ -470,33 +474,21 @@ final class AppModel: ObservableObject {
         // trailing edge, so the dashboard still refreshes with the newly-synced data , freshness is kept,
         // we just stop re-doing it dozens of times mid-download. removeDuplicates() still drops a slice that
         // stamped an identical second; the trailing refresh after a real change is never dropped.
-        let historyUpdates = live.$lastSyncedAt
-            .dropFirst()
-            .compactMap { $0 }
-            .removeDuplicates()
-            .map { _ in () }
-            .eraseToAnyPublisher()
-        #if os(iOS)
-        // A terminal edge also covers timeout/disconnect, which need not publish lastSyncedAt.
-        // Merge BEFORE debouncing so a successful transfer produces one refresh, and a new
-        // transfer slice resets the quiet window rather than starting another scoring pass.
-        let historyEvents = historyUpdates.merge(with: live.$backfilling
-            .removeDuplicates().dropFirst().map { _ in () }).eraseToAnyPublisher()
-        #else
-        let historyEvents = historyUpdates
-        #endif
-        historyEvents
-            .debounce(for: .seconds(2), scheduler: DispatchQueue.main)
-            .sink { [weak self] _ in
-                Task { [weak self] in
-                    guard let self else { return }
-                    #if os(iOS)
-                    guard !self.live.backfilling else { return }
-                    #endif
-                    await self.refreshAfterCompletedBackfill()
-                }
+        for c in DrainRefreshWiring.subscribe(
+            to: live,
+            refreshOnOuraStamp: { [weak self] in await self?.refreshAfterCompletedBackfill() },
+            onDrainEnded: { [weak self] in
+                guard let self else { return }
+                await DrainRefreshWiring.handleDrainEnded(
+                    endGrace: { RescoreBackgroundScheduler.noteDrainEnded() },
+                    owedToken: { RescoreBackgroundScheduler.currentOwedToken },
+                    refresh: { await self.refreshAfterCompletedBackfill() },
+                    settleDeferredRescore: { gated in await self.runDeferredRescoreIfOwed(gated: gated) }
+                )
             }
-            .store(in: &hrCancellables)
+        ) {
+            c.store(in: &hrCancellables)
+        }
 
         moments = (UserDefaults.standard.array(forKey: "moments") as? [Double] ?? [])
             .map { Date(timeIntervalSince1970: $0) }
@@ -815,7 +807,7 @@ final class AppModel: ObservableObject {
     /// Forced rather than `skipIfUnchanged`: an interrupted pass never advanced the watermark — by design,
     /// so that it cannot mark unscored data as scored — so gating on the fingerprint here would be asking
     /// a question whose answer is already known to be "yes, there is work".
-    func runDeferredRescoreIfOwed(waitForHistory: Bool = false) async {
+    func runDeferredRescoreIfOwed(waitForHistory: Bool = false, gated: Bool = false) async {
         if waitForHistory && live.backfilling { return }
         await intelligence.runSleepWearRescoreIfNeeded()
         // A pass already running here holds the owed mark itself and settles it when it finishes; forcing
@@ -829,19 +821,15 @@ final class AppModel: ObservableObject {
             return
         case .run: break
         }
-        // #2238: force only when the debt is UNPROVEN — an interrupted pass, whose watermark was
-        // deliberately never advanced. A pass that COMPLETED and was merely outvoted by a token recorded
-        // mid-pass did advance it, so asking the fingerprint is a real question with a real answer, and a
-        // "nothing changed" answer is the only thing that lets this chain stop.
-        //
-        // Without it a ring draining every 5 minutes re-scores 21 nights continuously while the app is
-        // awake: each pass runs longer than the drain interval, so it always finishes owing a newer debt,
-        // and the resume forces the next one whether or not a single row moved.
-        let fromCompletedPass = RescoreBackgroundScheduler.isOwedAfterCompletedPass
-        live.append(log: "re-score: resuming a pass an earlier attempt could not finish (#1538)"
-                    + (fromCompletedPass ? " — debt is from a completed pass, gating on the fingerprint (#2238)" : ""))
-        await intelligence.analyzeRecent(skipIfUnchanged: fromCompletedPass,
-                                         triggerLabel: fromCompletedPass ? "resume-gated" : "resume-forced")
+        let started = await DrainRefreshWiring.settleOwedRescore(
+            gated: gated,
+            computing: intelligence.computing,
+            log: { [live] line in live.append(log: line) },
+            analyze: { [intelligence] skipIfUnchanged, label in
+                await intelligence.analyzeRecent(skipIfUnchanged: skipIfUnchanged, triggerLabel: label)
+            }
+        )
+        guard started else { return }
         #if os(iOS)
         // The deferred pass is the one that finally produces today's score, and it runs with no UI
         // attached — so publish the snapshot here too, for the same reason the post-offload path does.

@@ -243,7 +243,8 @@ enum RescoreBackgroundScheduler {
             rescoreAlreadyOwed: isRescoreOwed,
             passInProgress: passInProgress,
             secondsSinceLastAttempt: secondsSinceLastAttempt,
-            lowPowerMode: lowPowerMode ?? hostLowPowerMode)
+            lowPowerMode: lowPowerMode ?? hostLowPowerMode,
+            offloadActive: offloadDraining())
 
         switch decision {
         case .deferToBackgroundTask(let reason):
@@ -276,6 +277,49 @@ enum RescoreBackgroundScheduler {
         guard getrusage(RUSAGE_SELF, &usage) == 0 else { return nil }
         func seconds(_ t: timeval) -> Double { Double(t.tv_sec) + Double(t.tv_usec) / 1_000_000 }
         return seconds(usage.ru_utime) + seconds(usage.ru_stime)
+    }
+
+    nonisolated static func processCpuField(_ cpuSeconds: Double?) -> String {
+        guard let cpuSeconds, cpuSeconds.isFinite else { return "" }
+        return String(format: " cpu=%.1fs", max(0, cpuSeconds))
+    }
+
+    /// True while a strap offload is draining. Wired by `AppModel` to `live.backfilling`.
+    static var offloadActive: () -> Bool = { false }
+    static var holdLog: (String) -> Void = { _ in }
+    static let offloadGraceSeconds: Double = 15
+    static let offloadHoldPollSeconds: Double = 2
+    static var lastOffloadSignalAt: Double?
+
+    static func noteOffloadSignalFell() {
+        lastOffloadSignalAt = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+    }
+
+    static func noteDrainEnded() {
+        lastOffloadSignalAt = nil
+    }
+
+    static func offloadDraining() -> Bool {
+        if offloadActive() { return true }
+        guard let fell = lastOffloadSignalAt else { return false }
+        let now = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+        return now - fell < offloadGraceSeconds
+    }
+
+    nonisolated static func holdWhileOffloadActive(
+        pollSeconds: Double = offloadHoldPollSeconds,
+        isHeld: @MainActor () -> Bool = { isBackgrounded && offloadDraining() },
+        onPoll: @MainActor () -> Void = { _ = recordCPUSample() }
+    ) async -> Bool {
+        guard await MainActor.run(body: { isHeld() }) else { return false }
+        let heldSince = DispatchTime.now().uptimeNanoseconds
+        await MainActor.run { holdLog("re-score: holding while an offload is in progress" + processCpuField(processCPUSeconds())) }
+        while await MainActor.run(body: { onPoll(); return isHeld() }), !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: UInt64(pollSeconds * 1_000_000_000))
+        }
+        let heldSeconds = Int(Double(DispatchTime.now().uptimeNanoseconds &- heldSince) / 1_000_000_000)
+        await MainActor.run { holdLog("re-score: hold ended, resuming (held \(heldSeconds)s)" + processCpuField(processCPUSeconds())) }
+        return true
     }
 
     /// What a completed pass cost, and whether it outlived its background grant.
@@ -328,6 +372,9 @@ enum RescoreBackgroundScheduler {
     /// `CPUPacingPolicy` (with wall-time `RescoreBackgroundPolicy.restSeconds` as fallback if the CPU read
     /// fails). In the foreground no CPU limit applies, so this returns immediately without resting.
     nonisolated static func paceIfBackgrounded(since mark: inout UInt64) async {
+        if await holdWhileOffloadActive() {
+            mark = DispatchTime.now().uptimeNanoseconds
+        }
         for _ in 0..<CPUPacingPolicy.maxRestsPerPacePoint {
             let (policyRest, background) = await MainActor.run { cpuRestStep() }
             guard background else {

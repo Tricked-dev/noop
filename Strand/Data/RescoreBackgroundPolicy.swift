@@ -104,7 +104,8 @@ enum RescoreBackgroundPolicy {
                        rescoreAlreadyOwed: Bool,
                        passInProgress: Bool = false,
                        secondsSinceLastAttempt: Double? = nil,
-                       lowPowerMode: Bool = false) -> Decision {
+                       lowPowerMode: Bool = false,
+                       offloadActive: Bool = false) -> Decision {
         guard isBackground else { return .run }
         if lowPowerMode {
             return .deferToBackgroundTask(reason: "iPhone Low Power Mode postpones background scoring")
@@ -113,6 +114,11 @@ enum RescoreBackgroundPolicy {
         guard isRealUpdate else {
             return .deferToBackgroundTask(
                 reason: "the backstop tick does not re-score while backgrounded; offloads run their own")
+        }
+
+        if offloadActive, !passInProgress {
+            return .deferToBackgroundTask(
+                reason: "an offload is in progress; the re-score stays owed until a later trigger after it ends")
         }
 
         if rescoreAlreadyOwed, !passInProgress,
