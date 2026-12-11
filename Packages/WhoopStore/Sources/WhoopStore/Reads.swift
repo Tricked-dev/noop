@@ -974,6 +974,21 @@ extension WhoopStore {
         }
     }
 
+    /// Earliest raw HR sample timestamp across `hrSample` and `ppgHrSample` for `deviceId`, or nil if none.
+    /// Mirrors `latestHRSampleTs(deviceId:)`: two B-tree index seeks, no table scan. Used to bound wide
+    /// history-repair passes to the actual raw HR span instead of walking thousands of empty calendar days.
+    public nonisolated func earliestHRSampleTs(deviceId: String) async throws -> Int? {
+        try syncRead { db in
+            try Int.fetchOne(db, sql: """
+                SELECT MIN(m) FROM (
+                    SELECT (SELECT MIN(ts) FROM hrSample WHERE deviceId = ?) AS m
+                    UNION ALL
+                    SELECT (SELECT MIN(ts) FROM ppgHrSample WHERE deviceId = ?)
+                )
+                """, arguments: [deviceId, deviceId])
+        }
+    }
+
     /// Per-table row counts for every accumulating decoded stream, keyed identically to Android's
     /// `WhoopRepository.storageRowCounts` so a maintainer reads the SAME map from either platform.
     ///

@@ -1267,6 +1267,27 @@ final class IntelligenceEngine: ObservableObject {
         let inDiskDays = diskDays
 
         if stopIfCancelled("prepare") { return }
+        // Bound wide history-repair passes (e.g. maxDays = 4000) to the earliest raw HR sample on disk
+        // instead of running tens of thousands of SQLite probes over empty years before the strap existed.
+        let effectiveMaxDays: Int
+        if selectedNight == nil && maxDays > StreamReadCap.routineScoringDays {
+            let candidateIds = Set(regDevices.map(\.id) + [deviceId, ownerFallbackId])
+            var earliestTs: Int?
+            for cid in candidateIds {
+                if let ts = try? await store.earliestHRSampleTs(deviceId: cid) {
+                    earliestTs = earliestTs.map { min($0, ts) } ?? ts
+                }
+            }
+            if let earliestTs {
+                let spanDays = max(StreamReadCap.routineScoringDays,
+                                   Int(max(0, nowLocalMidnight - earliestTs) / 86_400) + 3)
+                effectiveMaxDays = min(maxDays, spanDays)
+            } else {
+                effectiveMaxDays = StreamReadCap.routineScoringDays
+            }
+        } else {
+            effectiveMaxDays = maxDays
+        }
         let scanTask = Task.detached(priority: .utility) {
             () -> ([DayScan], [String], [String: (key: String, scan: DayScan)], [String: DiskDay]) in
             var out: [DayScan] = []
@@ -1285,7 +1306,7 @@ final class IntelligenceEngine: ObservableObject {
             // from the whole scan window and reuse it for every night so cross-night deviations survive.
             // #2884: the span comes from the one resolver the Full-Day chart also reads, so both learn the same anchor.
             let (skinAnchorScanFrom, skinAnchorScanTo) = StreamReadCap.skinAnchorScanRange(
-                nowLocalMidnight: nowLocalMidnight, maxDays: maxDays)
+                nowLocalMidnight: nowLocalMidnight, maxDays: effectiveMaxDays)
             var skinAnchorByOwner: [String: Double] = [:]
             var skinAnchorResolvedOwners = Set<String>()
             // #1005: the reuse cache, snapshotted in from the main-actor stored property; mutated here and
@@ -1334,7 +1355,7 @@ final class IntelligenceEngine: ObservableObject {
                                             unlabelledAliasOfWhoop5: activeWhoop5RR && o == Repository.whoopSource) }
             }
             var paceMark = DispatchTime.now().uptimeNanoseconds
-            for offset in 0..<maxDays {
+            for offset in 0..<effectiveMaxDays {
                 if cancellation.isCancelled { break }
                 if offset > 0 { await RescoreBackgroundScheduler.paceIfBackgrounded(since: &paceMark) }
                 if cancellation.isCancelled { break }
@@ -1425,7 +1446,7 @@ final class IntelligenceEngine: ObservableObject {
                             // path exactly as it was.
                             hrvWindowDetail: hrvTraceActive && dayStart == nowLocalMidnight)
                         dayCacheKey = key
-                        if persistDay, dayScanCacheLocal[day]?.key != key {
+                        if persistDay, fp.count > 0, dayScanCacheLocal[day]?.key != key {
                             diskWitness = try? await store.analysisContentDigest(from: witnessFrom, to: witnessTo)
                             if let saved = diskDaysLocal[day], saved.key == key,
                                let witness = diskWitness, saved.witness == witness {
@@ -2029,7 +2050,7 @@ final class IntelligenceEngine: ObservableObject {
             }
             // #1005: prune the reuse cache to the current 21-day window (the oldest day ages out at
             // midnight) and carry a one-line reuse diagnostic on the same channel as the skipped-day lines.
-            let dayCacheWindow = Set((0..<maxDays).map {
+            let dayCacheWindow = Set((0..<effectiveMaxDays).map {
                 AnalyticsEngine.dayString(nowLocalMidnight - $0 * 86_400, offsetSec: tzOffset) })
             dayScanCacheLocal = dayScanCacheLocal.filter { dayCacheWindow.contains($0.key) }
             diskDaysLocal = diskDaysLocal.filter { dayCacheWindow.contains($0.key) }
@@ -2051,7 +2072,7 @@ final class IntelligenceEngine: ObservableObject {
             }
             skippedDayLines.append("analyzeRecent dayCache reused=\(dayCacheReused)/"
                                    + "\(dayCacheReused + dayCacheCacheable) "
-                                   + "size=\(dayScanCacheLocal.count) days=\(maxDays)\(missBy)")
+                                   + "size=\(dayScanCacheLocal.count) days=\(effectiveMaxDays)\(missBy)")
             // #1538: where the pass actually goes. `prep` is the nine windowed store reads plus the
             // session matching between them; `score` is `analyzeDay`. The two do not sum to the pass
             // total — pass 2, the baseline folds and the reconciliation are outside this loop — so read
@@ -2445,7 +2466,7 @@ final class IntelligenceEngine: ObservableObject {
             store: store, computedId: computedId, from: oldestDay, to: newestDay,
             fresh: scoredNights.map { $0.daily }, ownerByDay: resolvedScoreOwnerByDay,
             nowLocalMidnight: nowLocalMidnight, now: now, offsetSec: tzOffset,
-            maxDays: maxDays, strictCanonicalAlias: strictCanonicalAlias, readState: selectedNight == nil ? nil : selectedReadState)
+            maxDays: effectiveMaxDays, strictCanonicalAlias: strictCanonicalAlias, readState: selectedNight == nil ? nil : selectedReadState)
         var appliedLegacySnapshots: [String: LegacyScoreSnapshot] = [:]
         var paceMark = DispatchTime.now().uptimeNanoseconds
         for night in scoredNights {
